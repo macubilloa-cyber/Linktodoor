@@ -1,0 +1,24 @@
+# Runs the pre-alert check on Vercel (bodega Consolidada + 17track) every hour.
+# Vercel's own cron (vercel.json) only runs once a day; this makes packages that reach the
+# Consolidada warehouse show up on the client page within the hour. Needs no secrets.
+name: Revisar pre-alertas (cada hora)
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: check-trackings
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Revisar bodegas
+        run: |
+          out="$(curl -sS -L --max-time 90 https://www.linktodoor.co/api/check-trackings)"
+          echo "$out"
+          echo "$out" | grep -q '"ok":true'

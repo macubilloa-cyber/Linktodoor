@@ -94,7 +94,14 @@ export async function box2boxLookup(trackingNumber, apiKey) {
     if (!data?.ok || data?.data?.vacio || !pkgs.length) return null;
     /* Only the package that really is this tracking */
     const ours = norm(trackingNumber);
-    return pkgs.find(p => norm(JSON.stringify(p)).includes(ours)) || null;
+    const match = pkgs.find(p => norm(JSON.stringify(p)).includes(ours));
+    if (!match) {
+      /* The warehouse answered with a different tracking: report it so a format mismatch is visible */
+      const shown = pkgs.map(p => Object.entries(p || {})
+        .filter(([k, v]) => /track|guia|numero/i.test(k) && typeof v === 'string').map(([, v]) => v).join('/') || '?');
+      noteError('Consolidada', trackingNumber, `la bodega devolvió otro tracking: ${shown.join(', ').slice(0, 120)}`);
+    }
+    return match || null;
   } catch (e) {
     noteError('Consolidada', trackingNumber, e.message);
     return null;
