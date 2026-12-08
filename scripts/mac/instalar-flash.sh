@@ -92,16 +92,13 @@ export async function box2boxLookup(trackingNumber, apiKey) {
     const data = await r.json();
     const pkgs = data?.data?.paquetes || [];
     if (!data?.ok || data?.data?.vacio || !pkgs.length) return null;
-    /* Only the package that really is this tracking */
+    /* Box2Box looks the tracking up itself and answers with ITS package number (e.g. 1315175656),
+       which often doesn't contain the client's tracking. Prefer a package that does contain it;
+       otherwise take what Box2Box returned. Short queries (8-digit phones) are not trackings. */
     const ours = norm(trackingNumber);
     const match = pkgs.find(p => norm(JSON.stringify(p)).includes(ours));
-    if (!match) {
-      /* The warehouse answered with a different tracking: report it so a format mismatch is visible */
-      const shown = pkgs.map(p => Object.entries(p || {})
-        .filter(([k, v]) => /track|guia|numero/i.test(k) && typeof v === 'string').map(([, v]) => v).join('/') || '?');
-      noteError('Consolidada', trackingNumber, `la bodega devolvió otro tracking: ${shown.join(', ').slice(0, 120)}`);
-    }
-    return match || null;
+    if (match) return match;
+    return ours.length >= 10 ? pkgs[0] : null;
   } catch (e) {
     noteError('Consolidada', trackingNumber, e.message);
     return null;
@@ -173,7 +170,9 @@ export async function warehousePatch(trackingNumber, bodega, b2bKey, { flash = t
         return {
           status:     'en_bodega',
           status_es:  'Recibido en Miami',
-          last_event: label ? `Bodega Consolidada: ${label}` : 'Recibido en la bodega Consolidada',
+          last_event: [label ? `Bodega Consolidada: ${label}` : 'Recibido en la bodega Consolidada',
+                       (pkg.trackingNumber || pkg.numero) ? `#${pkg.trackingNumber || pkg.numero}` : '',
+                       (pkg.pesoKg ?? pkg.peso) != null ? `${pkg.pesoKg ?? pkg.peso} kg` : ''].filter(Boolean).join(' · '),
           carrier:    'Bodega Consolidada',
           bodega:     'consolidada'
         };
