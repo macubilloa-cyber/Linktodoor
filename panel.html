@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Panel — Linktodoor</title>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <script src="factura-parser.js"></script>
   <style>
     :root {
@@ -376,6 +377,17 @@
             <option value="consolidada">📦 Consolidada (2071)</option>
             <option value="none">Sin bodega</option>
           </select>
+          <select id="alertas-recep" class="no-print" onchange="drawAlertas()" title="Filtrar por recepción en Miami"
+            style="width:auto;padding:6px 10px;border-radius:8px;font-size:.82rem;font-weight:700">
+            <option value="">Todas (recibidas y pendientes)</option>
+            <option value="recibido">🏬 Recibidas en Miami</option>
+            <option value="pendiente">⏳ Pendientes (no han llegado)</option>
+          </select>
+          <label class="no-print" style="font-size:.76rem;font-weight:600;color:var(--gray);white-space:nowrap" title="Fecha en que se recibió en Miami (o se pre-alertó, si aún está pendiente)">Desde
+            <input type="date" id="alertas-from" onchange="drawAlertas()" style="width:140px;padding:5px 8px;font-size:.82rem" /></label>
+          <label class="no-print" style="font-size:.76rem;font-weight:600;color:var(--gray);white-space:nowrap">Hasta
+            <input type="date" id="alertas-to" onchange="drawAlertas()" style="width:140px;padding:5px 8px;font-size:.82rem" /></label>
+          <button class="btn btn-primary btn-sm" onclick="exportAlertasExcel()" title="Descarga en Excel lo que ves filtrado, con una hoja resumen por cliente">⬇ Excel</button>
           <button class="btn btn-secondary btn-sm" id="alertas-check-btn" onclick="checkTrackingsNow()" title="Busca ya en las bodegas Flash y Consolidada y en 17track">🔍 Revisar bodegas ahora</button>
           <button class="btn btn-secondary btn-sm" onclick="renderAlertas()">↻ Actualizar</button>
         </div>
@@ -2790,8 +2802,8 @@ function drawAlertas() {
   empty.style.display = 'none';
   nomatch.style.display = 'none';
   const bodegaFilter = document.getElementById('alertas-bodega')?.value || '';
-  let alertList = !bodegaFilter ? allAlerts
-    : allAlerts.filter(a => bodegaFilter === 'none' ? !a.bodega : a.bodega === bodegaFilter);
+  const extraFilter  = !!(document.getElementById('alertas-recep')?.value || document.getElementById('alertas-from')?.value || document.getElementById('alertas-to')?.value);
+  let alertList = filteredAlertas();
 
   /* Update badge (always counts every bodega) */
   const pendingCount = allAlerts.filter(a => a.needs_notify).length;
@@ -2817,7 +2829,7 @@ function drawAlertas() {
       return words.every(w => hay.includes(w));
     });
   }
-  if (!alertList.length) { tbody.innerHTML = ''; (words.length || bodegaFilter ? nomatch : empty).style.display = ''; return; }
+  if (!alertList.length) { tbody.innerHTML = ''; (words.length || bodegaFilter || extraFilter ? nomatch : empty).style.display = ''; return; }
 
   tbody.innerHTML = alertList.map(alert => {
     const matched = byEmail[norm(alert.user_email)] || byName[norm(alert.client_name)];
@@ -2865,6 +2877,108 @@ function drawAlertas() {
         <td class="m-actions" style="white-space:nowrap"><div style="display:flex;flex-direction:column;gap:.35rem;align-items:flex-start">${notifyBtn}${dismissBtn}</div></td>
       </tr>`;
   }).join('');
+}
+
+/* ─── Recepción en Miami + exportar a Excel ─── */
+function alertRecibido(a) { return a.status === 'en_bodega'; }
+
+/* Fecha en que llegó a Miami (Flash trae la hora real; Consolidada, la de la revisión). Si aún está pendiente: la de pre-alerta. */
+function alertFechaRecepcion(a) {
+  if (!alertRecibido(a)) return null;
+  /* Solo Flash trae la hora real de recepción; en los demás casos last_event_time puede ser un evento viejo del courier */
+  return (a.bodega === 'flash' && a.last_event_time) || a.last_checked_at || a.created_at || null;
+}
+
+/* Local yyyy-mm-dd of a timestamp, to compare with <input type="date"> */
+function ymdLocal(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (isNaN(d)) return String(ts).slice(0, 10);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+
+/* Alerts after bodega + recepción + fecha filters (the search box is applied in drawAlertas / export) */
+function filteredAlertas() {
+  if (!_alertsData) return [];
+  const bodega = document.getElementById('alertas-bodega')?.value || '';
+  const recep  = document.getElementById('alertas-recep')?.value || '';
+  const from   = document.getElementById('alertas-from')?.value || '';
+  const to     = document.getElementById('alertas-to')?.value || '';
+  return _alertsData.allAlerts.filter(a => {
+    if (bodega && (bodega === 'none' ? a.bodega : a.bodega !== bodega)) return false;
+    const rec = alertRecibido(a);
+    if (recep === 'recibido'  && !rec) return false;
+    if (recep === 'pendiente' &&  rec) return false;
+    if (from || to) {
+      const d = ymdLocal(alertFechaRecepcion(a) || a.created_at);
+      if (!d || (from && d < from) || (to && d > to)) return false;
+    }
+    return true;
+  });
+}
+
+/* Same text search as the table */
+function alertasBuscadas(list) {
+  const norm = v => (v || '').trim().toLowerCase();
+  const byEmail = {}, byName = {};
+  _alertsData.clientList.forEach(c => { if (c.email) byEmail[norm(c.email)] = c; if (c.name) byName[norm(c.name)] = c; });
+  const words = (document.getElementById('alertas-search')?.value || '').trim().split(/\s+/).map(alertSearchKey).filter(Boolean);
+  return list.filter(a => {
+    if (!words.length) return true;
+    const c = byEmail[norm(a.user_email)] || byName[norm(a.client_name)] || {};
+    const hay = alertSearchKey([c.name, c.phone, a.client_name, a.user_email, a.tracking_number, a.description].join(' '));
+    return words.every(w => hay.includes(w));
+  }).map(a => {
+    const c = byEmail[norm(a.user_email)] || byName[norm(a.client_name)] || {};
+    return { a, cliente: c.name || a.client_name || a.user_email || '(sin cliente)', telefono: c.phone || '' };
+  });
+}
+
+function exportAlertasExcel() {
+  if (!_alertsData) { alert('Primero abrí Pre-alertas.'); return; }
+  if (typeof XLSX === 'undefined') { alert('No cargó la librería de Excel. Revisá la conexión y recargá la página.'); return; }
+  const rows = alertasBuscadas(filteredAlertas())
+    .sort((x, y) => x.cliente.localeCompare(y.cliente, 'es') || String(x.a.tracking_number).localeCompare(String(y.a.tracking_number)));
+  if (!rows.length) { alert('No hay pre-alertas con los filtros actuales.'); return; }
+
+  const fmtDate = ts => { const d = ymdLocal(ts); return d ? d.split('-').reverse().join('/') : ''; };
+  const bodegaTxt = b => b === 'flash' ? 'Flash (5414)' : b === 'consolidada' ? 'Consolidada (2071)' : '';
+
+  const detalle = rows.map(({ a, cliente, telefono }) => ({
+    'Cliente':            cliente,
+    'Teléfono':           telefono,
+    'Tracking':           a.tracking_number,
+    'Descripción':        a.description || '',
+    'Bodega':             bodegaTxt(a.bodega),
+    'Recepción en Miami': alertRecibido(a) ? 'Recibido' : 'Pendiente',
+    'Fecha pre-alerta':   fmtDate(a.created_at),
+    'Fecha recibido':     fmtDate(alertFechaRecepcion(a)),
+    'Estado':             a.status_es || (ALERT_STATUS[a.status]?.label || a.status || '').replace(/^[^\p{L}]+/u, ''),
+    'Último evento':      a.last_event || '',
+    'Courier':            a.carrier || '',
+  }));
+
+  /* Pivot por cliente: paquetes totales / recibidos / pendientes (+ los trackings pendientes, para la agencia) */
+  const by = {};
+  rows.forEach(({ a, cliente }) => {
+    const r = by[cliente] || (by[cliente] = { 'Cliente': cliente, 'Total paquetes': 0, 'Recibidos': 0, 'Pendientes': 0, _pend: [] });
+    r['Total paquetes']++;
+    if (alertRecibido(a)) r['Recibidos']++; else { r['Pendientes']++; r._pend.push(a.tracking_number); }
+  });
+  const pivot = Object.values(by).sort((x, y) => y['Pendientes'] - x['Pendientes'] || x['Cliente'].localeCompare(y['Cliente'], 'es'))
+    .map(r => ({ 'Cliente': r['Cliente'], 'Total paquetes': r['Total paquetes'], 'Recibidos': r['Recibidos'], 'Pendientes': r['Pendientes'], 'Trackings pendientes': r._pend.join(', ') }));
+  pivot.push({ 'Cliente': 'TOTAL', 'Total paquetes': pivot.reduce((s, r) => s + r['Total paquetes'], 0),
+    'Recibidos': pivot.reduce((s, r) => s + r['Recibidos'], 0), 'Pendientes': pivot.reduce((s, r) => s + r['Pendientes'], 0), 'Trackings pendientes': '' });
+
+  const wb = XLSX.utils.book_new();
+  const wsP = XLSX.utils.json_to_sheet(pivot);
+  wsP['!cols'] = [{ wch: 32 }, { wch: 15 }, { wch: 11 }, { wch: 11 }, { wch: 70 }];
+  const wsD = XLSX.utils.json_to_sheet(detalle);
+  wsD['!cols'] = [{ wch: 30 }, { wch: 14 }, { wch: 36 }, { wch: 28 }, { wch: 18 }, { wch: 16 }, { wch: 15 }, { wch: 14 }, { wch: 22 }, { wch: 45 }, { wch: 14 }];
+  wsD['!autofilter'] = { ref: wsD['!ref'] };
+  XLSX.utils.book_append_sheet(wb, wsP, 'Resumen por cliente');
+  XLSX.utils.book_append_sheet(wb, wsD, 'Detalle');
+  XLSX.writeFile(wb, `prealertas-${ymdLocal(new Date())}.xlsx`);
 }
 
 function alertStatusSelect(alert, sInfo) {
