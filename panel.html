@@ -2885,7 +2885,8 @@ function alertRecibido(a) { return a.status === 'en_bodega'; }
 /* Fecha en que llegó a Miami (Flash trae la hora real; Consolidada, la de la revisión). Si aún está pendiente: la de pre-alerta. */
 function alertFechaRecepcion(a) {
   if (!alertRecibido(a)) return null;
-  return a.last_event_time || a.last_checked_at || a.created_at || null;
+  /* Solo Flash trae la hora real de recepción; en los demás casos last_event_time puede ser un evento viejo del courier */
+  return (a.bodega === 'flash' && a.last_event_time) || a.last_checked_at || a.created_at || null;
 }
 
 /* Local yyyy-mm-dd of a timestamp, to compare with <input type="date"> */
