@@ -383,6 +383,17 @@
             <option value="recibido">🏬 Recibidas en Miami</option>
             <option value="pendiente">⏳ Pendientes (no han llegado)</option>
           </select>
+          <select id="alertas-sit" class="no-print" onchange="drawAlertas()" title="Filtrar por situación frente a la agencia"
+            style="width:auto;padding:6px 10px;border-radius:8px;font-size:.82rem;font-weight:700">
+            <option value="">Todas las situaciones</option>
+            <option value="atrasado">🔴 Atrasadas (no han llegado)</option>
+            <option value="en_tiempo">🟡 En tiempo (no han llegado)</option>
+            <option value="llego_tarde">🟠 Llegaron tarde</option>
+            <option value="llego_ok">🟢 Llegaron en tiempo</option>
+            <option value="sinrecibir">⏳ Sin recibir en Miami</option>
+          </select>
+          <label class="no-print" style="font-size:.76rem;font-weight:600;color:var(--gray);white-space:nowrap" title="Días máximos entre que llega a Miami y llega a Costa Rica">Límite días
+            <input type="number" id="alertas-lim" value="7" min="1" onchange="localStorage.setItem('ltd_lim', this.value); drawAlertas()" style="width:64px;padding:5px 8px;font-size:.82rem" /></label>
           <label class="no-print" style="font-size:.76rem;font-weight:600;color:var(--gray);white-space:nowrap" title="Fecha en que se recibió en Miami (o se pre-alertó, si aún está pendiente)">Desde
             <input type="date" id="alertas-from" onchange="drawAlertas()" style="width:140px;padding:5px 8px;font-size:.82rem" /></label>
           <label class="no-print" style="font-size:.76rem;font-weight:600;color:var(--gray);white-space:nowrap">Hasta
@@ -392,6 +403,7 @@
           <button class="btn btn-secondary btn-sm" onclick="renderAlertas()">↻ Actualizar</button>
         </div>
       </div>
+      <div id="alertas-resumen" class="no-print" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.8rem"></div>
       <div class="card">
         <div class="table-wrap">
           <table class="stack">
@@ -400,6 +412,7 @@
                 <th>Cliente</th>
                 <th>Tracking</th>
                 <th>Estado</th>
+                <th>Situación</th>
                 <th>Último evento</th>
                 <th>Revisado</th>
                 <th>Notificar</th>
@@ -2773,17 +2786,20 @@ let _alertsData = null;
 async function renderAlertas() {
   const tbody = document.getElementById('alertas-tbody');
   const empty = document.getElementById('alertas-empty');
-  tbody.innerHTML = LOADING_ROW(6);
+  tbody.innerHTML = LOADING_ROW(7);
   empty.style.display = 'none';
+  const limEl = document.getElementById('alertas-lim'); if (limEl && localStorage.getItem('ltd_lim')) limEl.value = localStorage.getItem('ltd_lim');
 
-  const [alertsRes, clientsRes] = await Promise.all([
+  const [alertsRes, clientsRes, facturas] = await Promise.all([
     sb.from('package_alerts').select('*')
       .order('needs_notify', { ascending: false })
       .order('created_at',   { ascending: false }),
-    sb.from('saved_clients').select('name, phone, email')
+    sb.from('saved_clients').select('name, phone, email'),
+    fetchFacturaLineas()
   ]);
 
-  _alertsData = { allAlerts: alertsRes.data || [], clientList: clientsRes.data || [] };
+  _alertsData = { allAlerts: alertsRes.data || [], clientList: clientsRes.data || [], llegada: new Map() };
+  _alertsData.llegada = matchLlegadas(_alertsData.allAlerts, facturas);
   drawAlertas();
 }
 
@@ -2802,8 +2818,9 @@ function drawAlertas() {
   empty.style.display = 'none';
   nomatch.style.display = 'none';
   const bodegaFilter = document.getElementById('alertas-bodega')?.value || '';
-  const extraFilter  = !!(document.getElementById('alertas-recep')?.value || document.getElementById('alertas-from')?.value || document.getElementById('alertas-to')?.value);
+  const extraFilter  = !!(document.getElementById('alertas-recep')?.value || document.getElementById('alertas-from')?.value || document.getElementById('alertas-to')?.value || document.getElementById('alertas-sit')?.value);
   let alertList = filteredAlertas();
+  drawAlertasResumen();
 
   /* Update badge (always counts every bodega) */
   const pendingCount = allAlerts.filter(a => a.needs_notify).length;
@@ -2865,6 +2882,7 @@ function drawAlertas() {
             : alert.bodega === 'consolidada' ? `<br><span style="display:inline-block;margin-top:3px;padding:1px 8px;border-radius:20px;font-size:.68rem;font-weight:800;background:#EEEEF8;color:#4848b8">📦 Consolidada</span>` : ''}
         </td>
         <td data-label="Estado">${alertStatusSelect(alert, sInfo)}</td>
+        <td data-label="Situación">${situacionBadge(alertSituacion(alert))}</td>
         <td style="font-size:.8rem;color:var(--gray);max-width:190px" data-label="Último evento">
           ${alert.last_event ? esc(alert.last_event) : '—'}
           ${alert.carrier ? `<br><span style="font-size:.72rem">${esc(alert.carrier)}</span>` : ''}
@@ -2878,6 +2896,89 @@ function drawAlertas() {
       </tr>`;
   }).join('');
 }
+
+/* ─── Situación frente a la agencia: ¿llegó a Costa Rica? ¿está atrasado? ─── */
+const SITUACION = {
+  atrasado:    { label: '🔴 Atrasado',            bg: '#FEE2E2', color: '#991b1b' },
+  en_tiempo:   { label: '🟡 En tiempo',           bg: '#FEF3C7', color: '#92400e' },
+  llego_tarde: { label: '🟠 Llegó tarde',         bg: '#FFEDD5', color: '#9a3412' },
+  llego_ok:    { label: '🟢 Llegó en tiempo',     bg: '#D1FAE5', color: '#065f46' },
+  sinrecibir:  { label: '⏳ Sin recibir en Miami', bg: '#F3F4F6', color: '#6B7280' },
+};
+
+/* Todas las líneas de facturas de la agencia (de 1000 en 1000) */
+async function fetchFacturaLineas() {
+  const out = [];
+  for (let from = 0; from < 20000; from += 1000) {
+    const { data, error } = await sb.from('factura_lineas').select('tracking,trackings,factura,created_at').range(from, from + 999);
+    if (error) { console.error(error); break; }
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
+/* Una pre-alerta "llegó" cuando su guía aparece en una factura de la agencia (fecha = cuando se cargó la factura) */
+function matchLlegadas(alerts, lineas) {
+  const exact = new Map(), all = [];
+  for (const l of lineas) {
+    const toks = [...new Set((l.trackings && l.trackings.length ? l.trackings : [l.tracking]).map(norm).filter(Boolean))];
+    const info = { factura: l.factura, at: l.created_at };
+    toks.forEach(t => { if (!exact.has(t)) exact.set(t, info); });
+    all.push({ toks, info });
+  }
+  const res = new Map();
+  for (const a of alerts) {
+    const t = norm(a.tracking_number);
+    if (t.length < 8) continue;
+    let hit = exact.get(t);
+    if (!hit && t.length >= 10) hit = (all.find(x => x.toks.some(k => k.length >= 10 && (k.includes(t) || t.includes(k)))) || {}).info;
+    if (hit) res.set(a.id, hit);
+  }
+  return res;
+}
+
+function diasEntre(ymdA, ymdB) {
+  return Math.round((new Date(ymdB + 'T00:00:00') - new Date(ymdA + 'T00:00:00')) / 86400000);
+}
+function alertLimite() { return Math.max(1, parseInt(document.getElementById('alertas-lim')?.value, 10) || 7); }
+
+/* { key, dias, factura, llegada } — dias = días en Miami hasta que llegó (o hasta hoy si no ha llegado) */
+function alertSituacion(a) {
+  if (!alertRecibido(a)) return { key: 'sinrecibir', dias: null };
+  const rec = ymdLocal(alertFechaRecepcion(a));
+  const arr = _alertsData?.llegada?.get(a.id);
+  const lim = alertLimite();
+  if (arr) {
+    const llegada = ymdLocal(arr.at);
+    const dias = Math.max(0, diasEntre(rec, llegada));
+    return { key: dias > lim ? 'llego_tarde' : 'llego_ok', dias, factura: arr.factura, llegada };
+  }
+  const dias = Math.max(0, diasEntre(rec, ymdLocal(new Date())));
+  return { key: dias > lim ? 'atrasado' : 'en_tiempo', dias };
+}
+
+function situacionBadge(sit) {
+  const m = SITUACION[sit.key];
+  return `<span style="display:inline-block;padding:3px 10px;border-radius:20px;font-size:.74rem;font-weight:800;background:${m.bg};color:${m.color};white-space:nowrap">${m.label}</span>`
+    + (sit.dias != null ? `<div style="font-size:.7rem;color:var(--gray);margin-top:3px">${sit.dias} día${sit.dias === 1 ? '' : 's'} desde Miami${sit.factura ? ` · fact. ${esc(sit.factura)}` : ''}</div>` : '');
+}
+
+/* Contadores de arriba (respetan bodega, recepción, fechas; no el filtro de situación) y sirven de atajo */
+function drawAlertasResumen() {
+  const box = document.getElementById('alertas-resumen');
+  if (!box) return;
+  const counts = {};
+  filteredAlertas(true).forEach(a => { const k = alertSituacion(a).key; counts[k] = (counts[k] || 0) + 1; });
+  const cur = document.getElementById('alertas-sit')?.value || '';
+  box.innerHTML = ['atrasado', 'en_tiempo', 'llego_tarde', 'llego_ok', 'sinrecibir'].map(k => {
+    const m = SITUACION[k];
+    return `<button type="button" onclick="setSituacion('${cur === k ? '' : k}')"
+      style="border:2px solid ${cur === k ? m.color : 'transparent'};background:${m.bg};color:${m.color};border-radius:12px;padding:.45rem .9rem;font-weight:800;font-size:.82rem;cursor:pointer">
+      ${m.label} <span style="font-size:1.05rem;margin-left:.3rem">${counts[k] || 0}</span></button>`;
+  }).join('');
+}
+function setSituacion(k) { document.getElementById('alertas-sit').value = k; drawAlertas(); }
 
 /* ─── Recepción en Miami + exportar a Excel ─── */
 function alertRecibido(a) { return a.status === 'en_bodega'; }
@@ -2898,8 +2999,9 @@ function ymdLocal(ts) {
 }
 
 /* Alerts after bodega + recepción + fecha filters (the search box is applied in drawAlertas / export) */
-function filteredAlertas() {
+function filteredAlertas(skipSit) {
   if (!_alertsData) return [];
+  const sit = skipSit ? '' : (document.getElementById('alertas-sit')?.value || '');
   const bodega = document.getElementById('alertas-bodega')?.value || '';
   const recep  = document.getElementById('alertas-recep')?.value || '';
   const from   = document.getElementById('alertas-from')?.value || '';
@@ -2909,6 +3011,7 @@ function filteredAlertas() {
     const rec = alertRecibido(a);
     if (recep === 'recibido'  && !rec) return false;
     if (recep === 'pendiente' &&  rec) return false;
+    if (sit && alertSituacion(a).key !== sit) return false;
     if (from || to) {
       const d = ymdLocal(alertFechaRecepcion(a) || a.created_at);
       if (!d || (from && d < from) || (to && d > to)) return false;
@@ -2953,6 +3056,10 @@ function exportAlertasExcel() {
     'Recepción en Miami': alertRecibido(a) ? 'Recibido' : 'Pendiente',
     'Fecha pre-alerta':   fmtDate(a.created_at),
     'Fecha recibido':     fmtDate(alertFechaRecepcion(a)),
+    'Situación':          SITUACION[alertSituacion(a).key].label.replace(/^[^\p{L}]+/u, ''),
+    'Días desde Miami':   alertSituacion(a).dias ?? '',
+    'Llegó a CR':         fmtDate(alertSituacion(a).llegada),
+    'Factura agencia':    alertSituacion(a).factura || '',
     'Estado':             a.status_es || (ALERT_STATUS[a.status]?.label || a.status || '').replace(/^[^\p{L}]+/u, ''),
     'Último evento':      a.last_event || '',
     'Courier':            a.carrier || '',
@@ -2961,20 +3068,24 @@ function exportAlertasExcel() {
   /* Pivot por cliente: paquetes totales / recibidos / pendientes (+ los trackings pendientes, para la agencia) */
   const by = {};
   rows.forEach(({ a, cliente }) => {
-    const r = by[cliente] || (by[cliente] = { 'Cliente': cliente, 'Total paquetes': 0, 'Recibidos': 0, 'Pendientes': 0, _pend: [] });
+    const r = by[cliente] || (by[cliente] = { 'Cliente': cliente, 'Total paquetes': 0, 'Recibidos': 0, 'Pendientes': 0, 'Atrasados': 0, 'En tiempo (no han llegado)': 0, 'Llegaron': 0, _pend: [] });
     r['Total paquetes']++;
-    if (alertRecibido(a)) r['Recibidos']++; else { r['Pendientes']++; r._pend.push(a.tracking_number); }
+    const k = alertSituacion(a).key;
+    if (alertRecibido(a)) r['Recibidos']++; else r['Pendientes']++;
+    if (k === 'atrasado') { r['Atrasados']++; r._pend.push(a.tracking_number); }
+    else if (k === 'en_tiempo') r['En tiempo (no han llegado)']++;
+    else if (k === 'llego_ok' || k === 'llego_tarde') r['Llegaron']++;
   });
-  const pivot = Object.values(by).sort((x, y) => y['Pendientes'] - x['Pendientes'] || x['Cliente'].localeCompare(y['Cliente'], 'es'))
-    .map(r => ({ 'Cliente': r['Cliente'], 'Total paquetes': r['Total paquetes'], 'Recibidos': r['Recibidos'], 'Pendientes': r['Pendientes'], 'Trackings pendientes': r._pend.join(', ') }));
-  pivot.push({ 'Cliente': 'TOTAL', 'Total paquetes': pivot.reduce((s, r) => s + r['Total paquetes'], 0),
-    'Recibidos': pivot.reduce((s, r) => s + r['Recibidos'], 0), 'Pendientes': pivot.reduce((s, r) => s + r['Pendientes'], 0), 'Trackings pendientes': '' });
+  const cols = ['Total paquetes', 'Recibidos', 'Pendientes', 'Atrasados', 'En tiempo (no han llegado)', 'Llegaron'];
+  const pivot = Object.values(by).sort((x, y) => y['Atrasados'] - x['Atrasados'] || x['Cliente'].localeCompare(y['Cliente'], 'es'))
+    .map(r => ({ 'Cliente': r['Cliente'], ...Object.fromEntries(cols.map(c => [c, r[c]])), 'Trackings atrasados': r._pend.join(', ') }));
+  pivot.push({ 'Cliente': 'TOTAL', ...Object.fromEntries(cols.map(c => [c, pivot.reduce((s, r) => s + r[c], 0)])), 'Trackings atrasados': '' });
 
   const wb = XLSX.utils.book_new();
   const wsP = XLSX.utils.json_to_sheet(pivot);
-  wsP['!cols'] = [{ wch: 32 }, { wch: 15 }, { wch: 11 }, { wch: 11 }, { wch: 70 }];
+  wsP['!cols'] = [{ wch: 32 }, { wch: 15 }, { wch: 11 }, { wch: 11 }, { wch: 11 }, { wch: 24 }, { wch: 11 }, { wch: 70 }];
   const wsD = XLSX.utils.json_to_sheet(detalle);
-  wsD['!cols'] = [{ wch: 30 }, { wch: 14 }, { wch: 36 }, { wch: 28 }, { wch: 18 }, { wch: 16 }, { wch: 15 }, { wch: 14 }, { wch: 22 }, { wch: 45 }, { wch: 14 }];
+  wsD['!cols'] = [{ wch: 30 }, { wch: 14 }, { wch: 36 }, { wch: 28 }, { wch: 18 }, { wch: 16 }, { wch: 15 }, { wch: 14 }, { wch: 18 }, { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 22 }, { wch: 45 }, { wch: 14 }];
   wsD['!autofilter'] = { ref: wsD['!ref'] };
   XLSX.utils.book_append_sheet(wb, wsP, 'Resumen por cliente');
   XLSX.utils.book_append_sheet(wb, wsD, 'Detalle');
